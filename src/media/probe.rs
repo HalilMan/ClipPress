@@ -1,5 +1,6 @@
 use crate::media::planner::FAST_PATH_MAX_BYTES;
 use crate::media::tools::command_no_window;
+use crate::win32::clipboard::normalize_verbatim_path;
 use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,10 @@ pub fn probe_video(ffprobe: &Path, raw_path: &Path) -> Result<VideoInfo, String>
         return Err(format!("File does not exist: {}", raw_path.display()));
     }
 
-    let canonical_path = std::fs::canonicalize(raw_path)
-        .map_err(|err| format!("Failed to resolve input path: {err}"))?;
+    let canonical_path = normalize_verbatim_path(
+        &std::fs::canonicalize(raw_path)
+            .map_err(|err| format!("Failed to resolve input path: {err}"))?,
+    );
 
     let metadata = std::fs::metadata(&canonical_path)
         .map_err(|err| format!("Failed to read file metadata: {err}"))?;

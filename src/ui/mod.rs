@@ -150,7 +150,7 @@ impl Component for ClipPressApp {
                             (
                                 InfoBarSeverity::Success,
                                 "Context menu registered".to_string(),
-                                "Right-click any video file and choose Crush for Discord (ClipPress)."
+                                "Hold Shift + Right-Click (or click Show more options) on any video file and choose Crush for Discord (ClipPress)."
                                     .to_string(),
                             )
                         })
@@ -309,7 +309,12 @@ impl ClipPressApp {
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(SystemBackdrop::Mica)
-                .client_size(480.0, 340.0)
+                .client_size(500.0, 520.0)
+                .constraints(WindowConstraints {
+                    min_width: Some(460.0),
+                    min_height: Some(500.0),
+                    ..Default::default()
+                })
                 .maximizable(false),
         );
 
@@ -318,15 +323,24 @@ impl ClipPressApp {
         } else {
             "Not registered"
         };
-        let reg_button_label = if state.context_menu_registered {
-            "Unregister Right-Click Menu"
+
+        // Use distinct keys so switching from Accent to default secondary mounts a fresh native
+        // WinUI 3 Button instead of calling SetStyle(None) on an Accent-styled instance.
+        let reg_button = if state.context_menu_registered {
+            keyed(
+                "unregister-btn",
+                Button::new()
+                    .on_click(context.message(Message::ToggleContextMenu))
+                    .content("Unregister Right-Click Menu"),
+            )
         } else {
-            "Register Right-Click Menu"
-        };
-        let reg_button_style = if state.context_menu_registered {
-            ButtonStyle::Default
-        } else {
-            ButtonStyle::Accent
+            keyed(
+                "register-btn",
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .on_click(context.message(Message::ToggleContextMenu))
+                    .content("Register Right-Click Menu"),
+            )
         };
 
         let menu_card = Border::new()
@@ -336,16 +350,19 @@ impl ClipPressApp {
             .corner_radius(8.0)
             .padding(14.0)
             .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBlock::new()
-                        .text("Windows Explorer Integration")
-                        .font_size(14.0),
-                    TextBlock::new().text(reg_status).font_size(12.0),
-                    Button::new()
-                        .style(reg_button_style)
-                        .on_click(context.message(Message::ToggleContextMenu))
-                        .content(reg_button_label),
-                )),
+                StackPanel::new().spacing(8.0).keyed_children([
+                    keyed(
+                        "menu-title",
+                        TextBlock::new()
+                            .text("Windows Explorer Integration")
+                            .font_size(14.0),
+                    ),
+                    keyed(
+                        "menu-status",
+                        TextBlock::new().text(reg_status).font_size(12.0),
+                    ),
+                    reg_button,
+                ]),
             );
 
         let (ffmpeg_status, has_ffmpeg) = match &state.tools {
@@ -373,11 +390,15 @@ impl ClipPressApp {
                 )),
             );
 
-        let mut children: Vec<View> = vec![
-            TextBlock::new().text("ClipPress").font_size(20.0).into(),
-            menu_card.into(),
-            test_card.into(),
-        ];
+        let header = StackPanel::new().spacing(2.0).children((
+            TextBlock::new().text("ClipPress").font_size(20.0),
+            TextBlock::new()
+                .text("Fast 20 MB video crusher for Discord")
+                .font_size(12.0)
+                .opacity(0.7),
+        ));
+
+        let mut children: Vec<View> = vec![header.into(), menu_card.into(), test_card.into()];
 
         if let Some((severity, title, message)) = &state.notice {
             children.push(
@@ -402,7 +423,12 @@ impl ClipPressApp {
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(SystemBackdrop::Mica)
-                .client_size(460.0, 260.0)
+                .client_size(480.0, 300.0)
+                .constraints(WindowConstraints {
+                    min_width: Some(440.0),
+                    min_height: Some(280.0),
+                    ..Default::default()
+                })
                 .maximizable(false),
         );
 

@@ -1,7 +1,7 @@
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, POINT};
@@ -42,18 +42,41 @@ impl Drop for ClipboardGuard {
     }
 }
 
-/// Strips the Win32 verbatim prefix (`\\?\`) so Explorer and Discord accept the dropped path.
-fn display_path_for_hdrop(path: &Path) -> Vec<u16> {
-    let raw = path.to_string_lossy();
-    let cleaned = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.into_owned()
+/// Normalizes Windows verbatim (`\\?\`) paths returned by `std::fs::canonicalize()` into standard
+/// absolute paths so FFmpeg, ffprobe, and Explorer/Discord `CF_HDROP` accept them while preserving
+/// full absolute paths (preventing `-` CLI flag injection).
+///
+/// - `\\?\C:\path\to\file.mp4` -> `C:\path\to\file.mp4`
+/// - `\\?\UNC\server\share\file.mp4` -> `\\server\share\file.mp4`
+/// - Other paths (already normal, or non-drive verbatim paths like `\\?\Volume{...}`) are kept as-is.
+pub fn normalize_verbatim_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
     };
 
-    std::ffi::OsStr::new(&cleaned)
+    if raw.len() > 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
+    }
+
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+
+    path.to_path_buf()
+}
+
+/// Encodes a normalized file path as a UTF-16 double-null-terminated buffer for `CF_HDROP`.
+fn display_path_for_hdrop(path: &Path) -> Vec<u16> {
+    let normalized = normalize_verbatim_path(path);
+    normalized
+        .as_os_str()
         .encode_wide()
         .chain([0u16, 0u16])
         .collect()
@@ -136,4 +159,61 @@ pub fn copy_file_to_clipboard(path: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_verbatim_local_drive_path() {
+        let input = Path::new(r"\\?\C:\Users\Alice\Videos\clip.mp4");
+        assert_eq!(
+            normalize_verbatim_path(input),
+            PathBuf::from(r"C:\Users\Alice\Videos\clip.mp4")
+        );
+    }
+
+    #[test]
+    fn preserves_leading_dash_filename_as_absolute_path() {
+        let input = Path::new(r"\\?\D:\clips\-flag-injection.mp4");
+        let normalized = normalize_verbatim_path(input);
+        assert_eq!(normalized, PathBuf::from(r"D:\clips\-flag-injection.mp4"));
+        assert!(!normalized.to_string_lossy().starts_with('-'));
+    }
+
+    #[test]
+    fn normalizes_verbatim_unc_path() {
+        let input = Path::new(r"\\?\UNC\fileserver\clips\demo.mp4");
+        assert_eq!(
+            normalize_verbatim_path(input),
+            PathBuf::from(r"\\fileserver\clips\demo.mp4")
+        );
+
+        let lowercase = Path::new(r"\\?\unc\fileserver\clips\demo.mp4");
+        assert_eq!(
+            normalize_verbatim_path(lowercase),
+            PathBuf::from(r"\\fileserver\clips\demo.mp4")
+        );
+    }
+
+    #[test]
+    fn leaves_standard_and_non_drive_verbatim_paths_unchanged() {
+        let standard = Path::new(r"C:\clips\demo.mp4");
+        assert_eq!(normalize_verbatim_path(standard), standard);
+
+        let unc = Path::new(r"\\fileserver\clips\demo.mp4");
+        assert_eq!(normalize_verbatim_path(unc), unc);
+
+        let volume = Path::new(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\clip.mp4");
+        assert_eq!(normalize_verbatim_path(volume), volume);
+    }
+
+    #[test]
+    fn hdrop_encoding_strips_verbatim_prefix_and_double_null_terminates() {
+        let wide = display_path_for_hdrop(Path::new(r"\\?\C:\clips\demo.mp4"));
+        assert!(wide.ends_with(&[0, 0]));
+        let decoded = String::from_utf16_lossy(&wide[..wide.len() - 2]);
+        assert_eq!(decoded, r"C:\clips\demo.mp4");
+    }
 }
