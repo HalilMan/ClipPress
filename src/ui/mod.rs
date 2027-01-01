@@ -1,7 +1,7 @@
 use crate::media::encoder::{CancelHandle, EncoderKind};
 use crate::media::tools::{MediaTools, discover_tools};
 use crate::media::{CrushEvent, CrushOutcome, crush_video};
-use crate::win32::registry;
+use crate::win32::shell_pkg;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows_pickers::OpenFilePicker;
@@ -17,6 +17,10 @@ pub enum Message {
     PauseAutoClose,
     CloseWindow,
     ToggleContextMenu,
+    ContextMenuUpdated {
+        registered: bool,
+        notice: (InfoBarSeverity, String, String),
+    },
     PickVideo,
     VideoPicked(Result<Option<PathBuf>, String>),
     BackToSetup,
@@ -29,6 +33,7 @@ enum Mode {
 
 struct SetupState {
     context_menu_registered: bool,
+    context_menu_busy: bool,
     tools: Option<MediaTools>,
     notice: Option<(InfoBarSeverity, String, String)>,
 }
@@ -61,7 +66,8 @@ impl ClipPressApp {
     fn new_setup() -> Self {
         Self {
             mode: Mode::Setup(SetupState {
-                context_menu_registered: registry::is_context_menu_registered(),
+                context_menu_registered: shell_pkg::is_registered(),
+                context_menu_busy: false,
                 tools: discover_tools(),
                 notice: None,
             }),
@@ -134,37 +140,66 @@ impl Component for ClipPressApp {
             }
             Message::ToggleContextMenu => {
                 if let Mode::Setup(state) = &mut self.mode {
-                    let result = if state.context_menu_registered {
-                        registry::unregister_context_menu().map(|()| {
-                            state.context_menu_registered = false;
-                            (
-                                InfoBarSeverity::Informational,
-                                "Context menu removed".to_string(),
-                                "ClipPress was unregistered from the video right-click menu."
-                                    .to_string(),
-                            )
-                        })
-                    } else {
-                        registry::register_context_menu().map(|()| {
-                            state.context_menu_registered = true;
-                            (
-                                InfoBarSeverity::Success,
-                                "Context menu registered".to_string(),
-                                "Hold Shift + Right-Click (or click Show more options) on any video file and choose Crush for Discord (ClipPress)."
-                                    .to_string(),
-                            )
-                        })
-                    };
-                    match result {
-                        Ok(notice) => state.notice = Some(notice),
-                        Err(err) => {
-                            state.notice = Some((
-                                InfoBarSeverity::Error,
-                                "Registry update failed".to_string(),
-                                err,
-                            ));
-                        }
+                    if state.context_menu_busy {
+                        return;
                     }
+                    state.context_menu_busy = true;
+                    let unregistering = state.context_menu_registered;
+                    let completion = context.completion();
+
+                    std::thread::spawn(move || {
+                        let (registered, notice) = if unregistering {
+                            match shell_pkg::unregister() {
+                                Ok(()) => (
+                                    false,
+                                    (
+                                        InfoBarSeverity::Informational,
+                                        "Context menu removed".to_string(),
+                                        "ClipPress was unregistered from the Windows 11 right-click menu."
+                                            .to_string(),
+                                    ),
+                                ),
+                                Err(err) => (
+                                    shell_pkg::is_registered(),
+                                    (
+                                        InfoBarSeverity::Error,
+                                        "Shell package update failed".to_string(),
+                                        err,
+                                    ),
+                                ),
+                            }
+                        } else {
+                            match shell_pkg::register() {
+                                Ok(()) => (
+                                    true,
+                                    (
+                                        InfoBarSeverity::Success,
+                                        "Context menu registered".to_string(),
+                                        "Right-click any video file in File Explorer and choose Crush for Discord (ClipPress)."
+                                            .to_string(),
+                                    ),
+                                ),
+                                Err(err) => (
+                                    shell_pkg::is_registered(),
+                                    (
+                                        InfoBarSeverity::Error,
+                                        "Shell package update failed".to_string(),
+                                        err,
+                                    ),
+                                ),
+                            }
+                        };
+
+                        let _ =
+                            completion.complete(Message::ContextMenuUpdated { registered, notice });
+                    });
+                }
+            }
+            Message::ContextMenuUpdated { registered, notice } => {
+                if let Mode::Setup(state) = &mut self.mode {
+                    state.context_menu_busy = false;
+                    state.context_menu_registered = registered;
+                    state.notice = Some(notice);
                 }
             }
             Message::PickVideo => {
@@ -318,8 +353,10 @@ impl ClipPressApp {
                 .maximizable(false),
         );
 
-        let reg_status = if state.context_menu_registered {
-            "Registered for current user (HKCU)"
+        let reg_status = if state.context_menu_busy {
+            "Updating Windows 11 shell package..."
+        } else if state.context_menu_registered {
+            "Registered for Windows 11 File Explorer"
         } else {
             "Not registered"
         };
@@ -330,6 +367,7 @@ impl ClipPressApp {
             keyed(
                 "unregister-btn",
                 Button::new()
+                    .is_enabled(!state.context_menu_busy)
                     .on_click(context.message(Message::ToggleContextMenu))
                     .content("Unregister Right-Click Menu"),
             )
@@ -338,6 +376,7 @@ impl ClipPressApp {
                 "register-btn",
                 Button::new()
                     .style(ButtonStyle::Accent)
+                    .is_enabled(!state.context_menu_busy)
                     .on_click(context.message(Message::ToggleContextMenu))
                     .content("Register Right-Click Menu"),
             )

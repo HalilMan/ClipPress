@@ -1,6 +1,6 @@
 pub mod clipboard;
 pub mod job;
-pub mod registry;
+pub mod shell_pkg;
 pub mod sound;
 
 use std::io;

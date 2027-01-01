@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/clippress-shell"]
+resolver = "3"
+
 [package]
 name = "clippress"
 version = "0.0.1"
@@ -5,6 +9,13 @@ edition = "2024"
 description = "Fast native Windows 11 video compressor for Discord's 20 MB limit"
 
 [dependencies]
+windows = { version = "0.101", features = [
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "Management_Deployment",
+] }
+windows-core = "0.101"
 windows-pickers = { version = "0.101", features = ["reactor"] }
 windows-reactor = "0.101"
 windows-registry = "0.101"
