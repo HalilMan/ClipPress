@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, CloseHandle, E_FAIL, E_INVALIDARG, E_NOTIMPL,
-    E_POINTER, HMODULE, S_FALSE, S_OK,
+    E_POINTER, ERROR_INSUFFICIENT_BUFFER, HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{
@@ -14,7 +14,10 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::Shell::{
     ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
@@ -23,6 +26,10 @@ use windows::Win32::UI::Shell::{
 use windows_core::{
     BOOL, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, w,
 };
+
+/// WinBase.h constant (`0x01`) for `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY`:
+/// launches the child process and its descendants outside the desktop app runtime environment.
+const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE: u32 = 0x01;
 
 /// Fixed CLSID for ClipPress Windows 11 Explorer command.
 /// Must match `packaging/AppxManifest.xml` exactly:
@@ -259,7 +266,75 @@ fn push_quoted_arg(out: &mut OsString, arg: &OsStr) {
     out.push(OsString::from_wide(&result));
 }
 
+/// RAII wrapper for a Win32 `PROC_THREAD_ATTRIBUTE_LIST` that frees it via
+/// `DeleteProcThreadAttributeList` on drop.
+struct ProcThreadAttributeList {
+    _buf: Vec<usize>,
+    raw: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+
+impl ProcThreadAttributeList {
+    fn new(attribute_count: u32) -> Result<Self> {
+        let mut byte_size: usize = 0;
+        // SAFETY: Passing `None` queries the required buffer size in `byte_size`.
+        let query_res = unsafe {
+            InitializeProcThreadAttributeList(None, attribute_count, Some(0), &mut byte_size)
+        };
+        if let Err(err) = query_res
+            && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+        {
+            return Err(err);
+        }
+        if byte_size == 0 {
+            return Err(Error::from(E_FAIL));
+        }
+
+        let words = byte_size.div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let raw = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr().cast::<c_void>());
+
+        // SAFETY: `raw` points to a properly aligned writable buffer of at least `byte_size` bytes.
+        unsafe {
+            InitializeProcThreadAttributeList(Some(raw), attribute_count, Some(0), &mut byte_size)?;
+        }
+
+        Ok(Self { _buf: buf, raw })
+    }
+
+    fn set_desktop_app_policy(&mut self, policy: &mut u32) -> Result<()> {
+        // SAFETY: `self.raw` is an initialized attribute list with capacity for this attribute;
+        // `policy` is a valid `u32` whose storage outlives `CreateProcessW` in the caller.
+        unsafe {
+            UpdateProcThreadAttribute(
+                self.raw,
+                0,
+                PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                Some((policy as *mut u32).cast::<c_void>()),
+                std::mem::size_of::<u32>(),
+                None,
+                None,
+            )
+        }
+    }
+
+    fn as_raw(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.raw
+    }
+}
+
+impl Drop for ProcThreadAttributeList {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was successfully initialized by `InitializeProcThreadAttributeList`
+        // and has not been deleted yet; `self._buf` stays alive until after this call.
+        unsafe {
+            DeleteProcThreadAttributeList(self.raw);
+        }
+    }
+}
+
 /// Spawns `clippress.exe` directly via `CreateProcessW` without invoking any shell.
+/// Breaks away from the Sparse MSIX Package Identity so `windows-reactor` runs unpackaged
+/// and dynamically bootstraps `Microsoft.WindowsAppRuntime.2`, and hides any console window.
 fn spawn_clippress(exe_path: &Path, target_path: &Path) -> Result<()> {
     let app_wide: Vec<u16> = exe_path
         .as_os_str()
@@ -268,14 +343,25 @@ fn spawn_clippress(exe_path: &Path, target_path: &Path) -> Result<()> {
         .collect();
     let mut cmd_wide = build_command_line_wide(exe_path, target_path);
 
-    let startup = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
+    let mut policy: u32 = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE;
+    let mut attr_list = ProcThreadAttributeList::new(1)?;
+    attr_list.set_desktop_app_policy(&mut policy)?;
+
+    let startup_ex = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+            ..Default::default()
+        },
+        lpAttributeList: attr_list.as_raw(),
     };
     let mut proc_info = PROCESS_INFORMATION::default();
+    let creation_flags =
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
 
     // SAFETY: `app_wide` is null-terminated UTF-16, `cmd_wide` is a mutable null-terminated UTF-16
-    // buffer as required by `CreateProcessW`, and `startup`/`proc_info` are valid stack structs.
+    // buffer as required by `CreateProcessW`, `startup_ex` is `#[repr(C)]` starting with
+    // `StartupInfo` (with `cb == size_of::<STARTUPINFOEXW>()` and `EXTENDED_STARTUPINFO_PRESENT`),
+    // and both `attr_list` and `policy` remain alive for the entire `CreateProcessW` call.
     unsafe {
         CreateProcessW(
             PCWSTR(app_wide.as_ptr()),
@@ -283,13 +369,15 @@ fn spawn_clippress(exe_path: &Path, target_path: &Path) -> Result<()> {
             None,
             None,
             false,
-            CREATE_UNICODE_ENVIRONMENT,
+            creation_flags,
             None,
             None,
-            &startup,
+            &startup_ex.StartupInfo,
             &mut proc_info,
         )?;
     }
+
+    drop(attr_list);
 
     // SAFETY: `CreateProcessW` succeeded and populated `hThread` and `hProcess`; closing both
     // detaches the child process cleanly without leaking handles.
@@ -371,6 +459,23 @@ mod tests {
         assert_eq!(
             rendered,
             r#""C:\Program Files\ClipPress\clippress.exe" "D:\My Clips\cool \"clip\".mp4""#
+        );
+    }
+
+    #[test]
+    fn command_line_preserves_spaces_apostrophes_and_french_accents() {
+        let exe = Path::new(
+            r"C:\Users\roblo\Documents\PROJEKT CODE\ClipPress\target\debug\clippress.exe",
+        );
+        let video = Path::new(r"C:\Users\roblo\Videos\Enregistrements d'écran\ma vidéo 2026.mp4");
+        let wide = build_command_line_wide(exe, video);
+        assert_eq!(wide.last(), Some(&0));
+        let rendered = OsString::from_wide(&wide[..wide.len() - 1])
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            rendered,
+            r#""C:\Users\roblo\Documents\PROJEKT CODE\ClipPress\target\debug\clippress.exe" "C:\Users\roblo\Videos\Enregistrements d'écran\ma vidéo 2026.mp4""#
         );
     }
 }
